@@ -1,0 +1,79 @@
+name: nightly-backup
+on:
+  schedule:
+    - cron: '17 1 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  PGHOST: aws-1-eu-west-1.pooler.supabase.com
+  PGPORT: "5432"
+  PGUSER: postgres.zddejwwaiuzwjikoidyw
+  PGDATABASE: postgres
+  PGSSLMODE: require
+  BACKUP_REPO: nn8181222-gif/ncf-backup
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      scratch:
+        image: postgres:17
+        env: { POSTGRES_PASSWORD: scratch-only, POSTGRES_DB: scratch }
+        ports: ["5433:5432"]
+    steps:
+      - name: Install postgres 17 client
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update -q && sudo apt-get install -y -q postgresql-client-17
+          pg_dump --version
+      - name: Dump, encrypt
+        env:
+          PGPASSWORD: ${{ secrets.NCF_DB_PASSWORD }}
+          BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          set -e
+          test -n "$PGPASSWORD" && test -n "$BACKUP_PASSPHRASE"
+          D=$(date -u +%Y-%m-%d)
+          pg_dump -Fc --no-owner --no-acl --schema=public -f /tmp/ncf.dump
+          ls -l /tmp/ncf.dump
+          openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -pass env:BACKUP_PASSPHRASE -in /tmp/ncf.dump -out /tmp/ncf-$D.dump.enc
+          sha256sum /tmp/ncf-$D.dump.enc
+          echo "D=$D" >> $GITHUB_ENV
+          Q="select table_name, (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', table_schema, table_name), false, true, '')))[1]::text as n from information_schema.tables where table_schema='public' and table_type='BASE TABLE' order by 1"
+          psql -At -F ' ' -c "$Q" > /tmp/counts_src.txt
+          cat /tmp/counts_src.txt
+          echo "$Q" > /tmp/q.sql
+      - name: Restore test on scratch database
+        env:
+          BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          set -e
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:BACKUP_PASSPHRASE -in /tmp/ncf-$D.dump.enc -out /tmp/restore.dump
+          export PGHOST=127.0.0.1 PGPORT=5433 PGUSER=postgres PGPASSWORD=scratch-only PGDATABASE=scratch PGSSLMODE=disable
+          psql -c 'drop schema public cascade'
+          pg_restore --no-owner --no-acl -d scratch /tmp/restore.dump
+          psql -At -F ' ' -c "$(cat /tmp/q.sql)" > /tmp/counts_restored.txt
+          diff /tmp/counts_src.txt /tmp/counts_restored.txt && echo "RESTORE TEST PASS: row counts identical"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ncf-db-${{ env.D }}
+          path: /tmp/ncf-${{ env.D }}.dump.enc
+          retention-days: 30
+      - name: Weekly copy into the private backup repo
+        if: ${{ github.event_name == 'workflow_dispatch' || format('{0}', github.event.schedule) != '' }}
+        env:
+          BACKUP_REPO_TOKEN: ${{ secrets.BACKUP_REPO_TOKEN }}
+        run: |
+          set -e
+          if [ -z "$BACKUP_REPO_TOKEN" ]; then echo "no token secret"; exit 1; fi
+          git clone --depth 1 "https://x-access-token:$BACKUP_REPO_TOKEN@github.com/$BACKUP_REPO.git" /tmp/bk
+          mkdir -p /tmp/bk/weekly
+          base64 -w 76 /tmp/ncf-$D.dump.enc > /tmp/bk/weekly/latest.dump.enc.b64
+          echo "$D" > /tmp/bk/weekly/latest.date
+          cp /tmp/ncf-$D.dump.enc /tmp/bk/weekly/ncf-$D.dump.enc
+          cd /tmp/bk
+          git config user.name ncf-backup && git config user.email ncf-backup@users.noreply.github.com
+          git add -A weekly && git commit -m "backup $D ($(stat -c%s weekly/latest.dump.enc.b64) bytes b64)" && git push
