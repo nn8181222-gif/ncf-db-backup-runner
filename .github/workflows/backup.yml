@@ -19,61 +19,80 @@ jobs:
     services:
       scratch:
         image: postgres:17
-        env: { POSTGRES_PASSWORD: scratch-only, POSTGRES_DB: scratch }
-        ports: ["5433:5432"]
+        env:
+          POSTGRES_PASSWORD: scratch-only
+          POSTGRES_DB: scratch
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
     steps:
-      - name: Install postgres 17 client
+      - name: Postgres 17 client
         run: |
-          sudo install -d /usr/share/postgresql-common/pgdg
-          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
-          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
-          sudo apt-get update -q && sudo apt-get install -y -q postgresql-client-17
+          set -e
+          if ! command -v pg_dump >/dev/null || [ "$(pg_dump --version | grep -o '1[0-9]')" != "17" ]; then
+            sudo install -d /usr/share/postgresql-common/pgdg
+            sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+            echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+            sudo apt-get update -q
+            sudo apt-get install -y -q postgresql-client-17
+          fi
           pg_dump --version
-      - name: Dump, encrypt
+      - name: Dump and encrypt
         env:
           PGPASSWORD: ${{ secrets.NCF_DB_PASSWORD }}
           BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
         run: |
           set -e
-          test -n "$PGPASSWORD" && test -n "$BACKUP_PASSPHRASE"
+          test -n "$PGPASSWORD" || { echo "missing NCF_DB_PASSWORD"; exit 1; }
+          test -n "$BACKUP_PASSPHRASE" || { echo "missing BACKUP_PASSPHRASE"; exit 1; }
           D=$(date -u +%Y-%m-%d)
+          echo "D=$D" >> "$GITHUB_ENV"
           pg_dump -Fc --no-owner --no-acl --schema=public -f /tmp/ncf.dump
+          test -s /tmp/ncf.dump
           ls -l /tmp/ncf.dump
-          openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -pass env:BACKUP_PASSPHRASE -in /tmp/ncf.dump -out /tmp/ncf-$D.dump.enc
-          sha256sum /tmp/ncf-$D.dump.enc
-          echo "D=$D" >> $GITHUB_ENV
+          openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -pass env:BACKUP_PASSPHRASE -in /tmp/ncf.dump -out "/tmp/ncf-$D.dump.enc"
+          sha256sum "/tmp/ncf-$D.dump.enc"
           Q="select table_name, (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', table_schema, table_name), false, true, '')))[1]::text as n from information_schema.tables where table_schema='public' and table_type='BASE TABLE' order by 1"
-          psql -At -F ' ' -c "$Q" > /tmp/counts_src.txt
-          cat /tmp/counts_src.txt
           echo "$Q" > /tmp/q.sql
-      - name: Restore test on scratch database
+          psql -At -F ' ' -c "$Q" > /tmp/counts_src.txt
+          wc -l /tmp/counts_src.txt
+      - name: Restore test
         env:
           BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
         run: |
           set -e
-          openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:BACKUP_PASSPHRASE -in /tmp/ncf-$D.dump.enc -out /tmp/restore.dump
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:BACKUP_PASSPHRASE -in "/tmp/ncf-$D.dump.enc" -out /tmp/restore.dump
           export PGHOST=127.0.0.1 PGPORT=5433 PGUSER=postgres PGPASSWORD=scratch-only PGDATABASE=scratch PGSSLMODE=disable
-          psql -c 'drop schema public cascade'
+          psql -q -c 'drop schema public cascade; create schema public;'
           pg_restore --no-owner --no-acl -d scratch /tmp/restore.dump
           psql -At -F ' ' -c "$(cat /tmp/q.sql)" > /tmp/counts_restored.txt
-          diff /tmp/counts_src.txt /tmp/counts_restored.txt && echo "RESTORE TEST PASS: row counts identical"
-      - uses: actions/upload-artifact@v4
+          diff /tmp/counts_src.txt /tmp/counts_restored.txt
+          echo "RESTORE TEST PASS: table row counts identical"
+      - name: Keep the encrypted dump for 30 days
+        uses: actions/upload-artifact@v4
         with:
           name: ncf-db-${{ env.D }}
           path: /tmp/ncf-${{ env.D }}.dump.enc
           retention-days: 30
       - name: Weekly copy into the private backup repo
-        if: ${{ github.event_name == 'workflow_dispatch' || format('{0}', github.event.schedule) != '' }}
         env:
           BACKUP_REPO_TOKEN: ${{ secrets.BACKUP_REPO_TOKEN }}
         run: |
           set -e
-          if [ -z "$BACKUP_REPO_TOKEN" ]; then echo "no token secret"; exit 1; fi
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] && [ "$(date -u +%u)" != "1" ]; then
+            echo "not Monday and not manual - artifact only"; exit 0
+          fi
+          test -n "$BACKUP_REPO_TOKEN" || { echo "missing BACKUP_REPO_TOKEN"; exit 1; }
           git clone --depth 1 "https://x-access-token:$BACKUP_REPO_TOKEN@github.com/$BACKUP_REPO.git" /tmp/bk
           mkdir -p /tmp/bk/weekly
-          base64 -w 76 /tmp/ncf-$D.dump.enc > /tmp/bk/weekly/latest.dump.enc.b64
+          base64 -w 76 "/tmp/ncf-$D.dump.enc" > /tmp/bk/weekly/latest.dump.enc.b64
           echo "$D" > /tmp/bk/weekly/latest.date
-          cp /tmp/ncf-$D.dump.enc /tmp/bk/weekly/ncf-$D.dump.enc
+          cp "/tmp/ncf-$D.dump.enc" "/tmp/bk/weekly/ncf-$D.dump.enc"
           cd /tmp/bk
-          git config user.name ncf-backup && git config user.email ncf-backup@users.noreply.github.com
-          git add -A weekly && git commit -m "backup $D ($(stat -c%s weekly/latest.dump.enc.b64) bytes b64)" && git push
+          git config user.name ncf-backup
+          git config user.email ncf-backup@users.noreply.github.com
+          git add -A weekly
+          git commit -m "weekly encrypted backup $D"
+          git push
+          echo "PUSHED $(stat -c%s weekly/latest.dump.enc.b64) bytes b64"
