@@ -1,7 +1,7 @@
 name: nightly-backup
 on:
-  schedule:
-    - cron: '17 1 * * *'
+  # nightly schedule disabled 2026-12-13: backup moves into the app on the server.
+  # manual runs only, for a fallback check.
   workflow_dispatch:
 permissions:
   contents: read
